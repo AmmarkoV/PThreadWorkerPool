@@ -92,23 +92,26 @@ int main(int argc, char *argv[])
     int numberOfThreads    = 8;
 
     //Attempt to comply with an OMP_NUM_THREADS environment variable if it exists
-    if (get_omp_num_threads_from_env()!=0)
+    int ompThreads = get_omp_num_threads_from_env();
+    if (ompThreads!=0)
        {
-         numberOfThreads = get_omp_num_threads_from_env();
+         numberOfThreads = ompThreads;
          fprintf(stdout,"Number of threads set to %u using OMP_NUM_THREADS environment variable\n",numberOfThreads);
        }
 
-    if (argc>0)
+    if (argc>1)
     {
-      for (int i=0; i<argc; i++)
+      for (int i=1; i<argc; i++)
       {
         if (strcmp(argv[i],"--threads")==0)
                 {
+                    if (i+1 >= argc) { fprintf(stderr,"--threads requires an argument\n"); break; }
                     numberOfThreads  = atoi(argv[i+1]);
                     fprintf(stdout,"Number of threads set to %u\n",numberOfThreads);
                 } else
         if (strcmp(argv[i],"--iterations")==0)
                 {
+                    if (i+1 >= argc) { fprintf(stderr,"--iterations requires an argument\n"); break; }
                     numberOfIterations  = atoi(argv[i+1]);
                     fprintf(stdout,"Number of iterations set to %u\n",numberOfIterations);
                 } else
@@ -116,8 +119,6 @@ int main(int argc, char *argv[])
                 {
                     elevate_nice_priority(-20);
                 }
-
-
       }
     }
 
