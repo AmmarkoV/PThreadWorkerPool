@@ -26,7 +26,7 @@ extern "C"
 {
 #endif
 
-static const char pthreadWorkerPoolVersion[]="0.40";
+static const char pthreadWorkerPoolVersion[]="0.41"; //0.41: async kick/wait split (threadpoolMainThreadKickWorkers + threadpoolMainThreadWaitForKickedWorkersToFinishTimeoutSeconds)
 
 #define SPIN_SLEEP_TIME_MICROSECONDS 120
 
@@ -251,7 +251,7 @@ static int set_realtime_thread_priority()
  * @brief Function for retrieving the OMP_NUM_THREADS
  * @return Returns the number of threads or 0 if OMP_NUM_THREADS is not declared.
  */
-static int get_omp_num_threads_from_env(void) 
+static int get_omp_num_threads_from_env(void)
 {
     const char *env = getenv("OMP_NUM_THREADS");
     if (env != NULL) {
@@ -372,6 +372,84 @@ static int threadpoolMainThreadPrepareWorkForWorkers(struct workerPool * pool)
         }
 
         pthread_mutex_lock(&pool->startWorkMutex); //This will be released by threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * @brief Actually RELEASE the workers that threadpoolMainThreadPrepareWorkForWorkers
+ *        armed, WITHOUT waiting for them — the broadcast half of
+ *        threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds. This is what makes a true
+ *        start/collect pipeline possible: historically "StartUpdate" only called Prepare (which
+ *        merely takes the start lock), so the workers did not begin until the combined wait
+ *        function ran — i.e. nothing ever overlapped. Call sequence for async use:
+ *        Prepare -> Kick -> (main thread does other things) -> WaitForKickedWorkers.
+ *        NOTE: workers that finish while the main thread is away spin on mainThreadWaiting
+ *        (usleep(SPIN_SLEEP_TIME_MICROSECONDS) loop in threadpoolWorkerLoopEnd) until the wait
+ *        call arrives — cheap, but a worker pool redesign could remove it.
+ * @param pool Pointer to the worker pool.
+ * @return Returns 1 on success, 0 on failure.
+ */
+static int threadpoolMainThreadKickWorkers(struct workerPool * pool)
+{
+    if (pool==0) { return 0; }
+    if (pool->initialized)
+    {
+        pool->work=1;
+        //We consider all workers as active from now on!
+        pool->activeWorkers = pool->numberOfThreads;
+        pthread_cond_broadcast(&pool->startWorkCondition); //Broadcast starting condition
+        //Release lock for starting work that main thread held since threadpoolMainThreadPrepareWorkForWorkers was called
+        pthread_mutex_unlock(&pool->startWorkMutex);       //Now start worker threads
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * @brief Wait for workers previously released by threadpoolMainThreadKickWorkers.
+ *        ONLY the waiting half — it does NOT re-broadcast / reset activeWorkers (using the
+ *        combined WaitForWorkersToFinish function after a Kick would reset activeWorkers to N
+ *        after some workers already completed, waiting for completions that will never come).
+ * @param pool Pointer to the worker pool.
+ * @param timeout Number of seconds to wait, otherwise abort process as stuck (0 = wait forever).
+ * @return Returns 1 on success, 0 on failure.
+ */
+static int threadpoolMainThreadWaitForKickedWorkersToFinishTimeoutSeconds(struct workerPool * pool, int timeoutSeconds)
+{
+    if (pool==0) { return 0; }
+    if (pool->initialized)
+    {
+        struct timespec ts;
+        if (timeoutSeconds!=0)
+        {
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += timeoutSeconds;
+        }
+
+        pthread_mutex_lock(&pool->completeWorkMutex);
+        pool->mainThreadWaiting = 1;
+
+        while (pool->activeWorkers>0)
+        {
+            pool->mainThreadWaiting = 1;
+            if (timeoutSeconds!=0)
+            {
+                int ret = pthread_cond_timedwait(&pool->completeWorkCondition, &pool->completeWorkMutex, &ts);
+                if (ret == ETIMEDOUT)
+                {
+                    fprintf(stderr, "\n\npthreadWorkerPool: Timeout (%u sec) occurred @ %u of %u, threads are stuck.\n", timeoutSeconds, pool->activeWorkers, pool->numberOfThreads);
+                    abort();
+                }
+            } else
+            {
+                pthread_cond_wait(&pool->completeWorkCondition, &pool->completeWorkMutex);
+            }
+        }
+
+        pool->mainThreadWaiting = 0;
+        pthread_mutex_unlock(&pool->completeWorkMutex);
         return 1;
     }
     return 0;
