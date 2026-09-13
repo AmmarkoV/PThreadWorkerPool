@@ -41,6 +41,7 @@ struct threadContext
     struct workerPool * pool;
     unsigned int threadID;
     char threadInitialized;
+    char alive; //1 if pthread_create succeeded for this slot, 0 if this slot was never started
 };
 
 /**
@@ -68,7 +69,8 @@ struct workerPool
     pthread_cond_t  completeWorkCondition;
     //---------------------
 
-    unsigned int numberOfThreads;
+    unsigned int numberOfThreads;      //Number of threads that were successfully created (i.e. alive)
+    unsigned int numberOfThreadSlots;  //Number of slots allocated in workerPoolContext/workerPoolIDs (the requested spawn count)
     //---------------------
     struct threadContext *workerPoolContext;
     pthread_t * workerPoolIDs;
@@ -160,10 +162,11 @@ static int stick_this_thread_to_core(int core_id)
 /**
  * @brief Function to change the priority of the process using `nice()`
  * @param priority The niceness value to set (-20 for highest priority, 19 for lowest)
- * @return Returns 0 on success, -1 on failure.
+ * @return Returns 1 on success, 0 on failure.
  */
 static int set_process_nice(int priority)
 {
+    errno = 0; // nice() can legitimately return -1 on success, so errno must be cleared first
     int ret = nice(priority);
     if (ret == -1 && errno != 0)  // Check for errors
     {
@@ -198,7 +201,7 @@ static int elevate_nice_priority(int priority)
 
 /**
  * @brief Function for setting the real-time priority of a thread.
- * @return Returns 0 on success, -1 on failure.
+ * @return Returns 1 on success, 0 on failure.
  */
 static int set_realtime_thread_priority()
 {
@@ -571,6 +574,7 @@ static int threadpoolCreate(struct workerPool * pool,unsigned int numberOfThread
     pool->mainThreadWaiting = 0;
     pool->workersWaiting = 0;
     pool->numberOfThreads = 0;
+    pool->numberOfThreadSlots = numberOfThreadsToSpawn;
     pool->workerPoolIDs     = (pthread_t*) malloc(sizeof(pthread_t) * numberOfThreadsToSpawn);
     pool->workerPoolContext = (struct threadContext*) malloc(sizeof(struct threadContext) * numberOfThreadsToSpawn);
     //--------------------------------------------------
@@ -606,6 +610,7 @@ static int threadpoolCreate(struct workerPool * pool,unsigned int numberOfThread
     {
         pool->workerPoolContext[i].threadID=i;
         pool->workerPoolContext[i].threadInitialized = 0;
+        pool->workerPoolContext[i].alive = 0;
         pool->workerPoolContext[i].argumentToPass=argument;
         pool->workerPoolContext[i].pool=pool;
 
@@ -620,18 +625,29 @@ static int threadpoolCreate(struct workerPool * pool,unsigned int numberOfThread
                                      (void*) &pool->workerPoolContext[i]
                                    );
 
+        pool->workerPoolContext[i].alive = (result == 0);
         threadsCreated += (result == 0);
     }
 
-    //Wait for all threads to signal that they are initialized
+    if (threadsCreated!=(int)numberOfThreadsToSpawn)
+    {
+        fprintf(stderr,"Failed spawning %u of %u worker threads, continuing with the ones that started\n",numberOfThreadsToSpawn-threadsCreated,numberOfThreadsToSpawn);
+    }
+
+    //Wait for all threads that actually started to signal that they are initialized.
+    //We must scan every requested slot (not just the first threadsCreated of them) since a
+    //failed pthread_create can leave a "dead" slot anywhere in the array - skip those via "alive".
     fprintf(stderr,"Waiting for threads to start : ");
     pthread_mutex_lock(&pool->completeWorkMutex);
     while (1)
     {
       unsigned int threadsThatAreReady=0;
-      for (unsigned int i=0; i<(unsigned int)threadsCreated; i++)
+      for (unsigned int i=0; i<numberOfThreadsToSpawn; i++)
       {
-          threadsThatAreReady+=pool->workerPoolContext[i].threadInitialized;
+          if (pool->workerPoolContext[i].alive)
+          {
+              threadsThatAreReady+=pool->workerPoolContext[i].threadInitialized;
+          }
       }
 
       if (threadsThatAreReady==(unsigned int)threadsCreated)
@@ -667,9 +683,14 @@ static int threadpoolDestroy(struct workerPool *pool)
     pthread_mutex_unlock(&pool->startWorkMutex);
 
 
-    for (unsigned int i=0; i<pool->numberOfThreads; i++)
+    // Join only the slots that actually got a thread started (skip any "dead" slot
+    // left behind by a failed pthread_create in threadpoolCreate).
+    for (unsigned int i=0; i<pool->numberOfThreadSlots; i++)
     {
-        pthread_join(pool->workerPoolIDs[i],0);
+        if (pool->workerPoolContext[i].alive)
+        {
+            pthread_join(pool->workerPoolIDs[i],0);
+        }
     }
 
     // Clean up and exit.
