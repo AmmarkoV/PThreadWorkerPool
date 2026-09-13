@@ -10,6 +10,7 @@
 
 //After being compiled you can run it e.g. using :
 //   ./example --threads 8 --iterations 64
+//   ./example --threads 8 --iterations 64 --async   (exercises the Prepare/Kick/WaitForKicked pipeline pattern)
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -90,6 +91,7 @@ int main(int argc, char *argv[])
 
     int numberOfIterations = 128;
     int numberOfThreads    = 8;
+    int asyncMode          = 0;
 
     //Attempt to comply with an OMP_NUM_THREADS environment variable if it exists
     int ompThreads = get_omp_num_threads_from_env();
@@ -118,6 +120,11 @@ int main(int argc, char *argv[])
         if (strcmp(argv[i],"--rt")==0)
                 {
                     elevate_nice_priority(-20);
+                } else
+        if (strcmp(argv[i],"--async")==0)
+                {
+                    asyncMode = 1;
+                    fprintf(stdout,"Using the async Prepare/Kick/(other work)/WaitForKicked pipeline pattern\n");
                 }
       }
     }
@@ -150,15 +157,35 @@ int main(int argc, char *argv[])
                 context[contextID].computationInput = (float)rand()/(float)(RAND_MAX/1000);
             }
 
-            //After preparing the work they need to do the next function will start the threads and wait forever for them to complete their work
-            //it is equivalent to threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds(&pool,0);
-            fprintf(stdout,"Main thread waiting for workers to do tasks..!\n");
-            threadpoolMainThreadWaitForWorkersToFinish(&pool);
+            if (asyncMode)
+            {
+                //Async pipeline pattern: Kick releases the workers without waiting for them, so the
+                //main thread can go do unrelated work (e.g. prepare the next batch's inputs, I/O, ..)
+                //before it eventually collects this round's results with WaitForKickedWorkers.
+                threadpoolMainThreadKickWorkers(&pool);
 
-            //Alternatively the next function has a hard timeout limit, if the wait for a thread takes more time
-            //the library will abort, terminating the execution of the process to avoid deadlocks..
-            //the given limit should be large and this function exists to prevent deadlocks in a very noticeable way
-            //threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds(&pool,10); //wait for up to 10 sec before stopping program execution
+                //Simulate the main thread doing unrelated work for a variable amount of time, cycling
+                //through 0/short/long delays so we exercise both "workers already finished before we
+                //call Wait" and "workers still running when we call Wait".
+                unsigned int simulatedOtherWorkMsec = (iterationID % 3) * 250; // 0, 250, 500 ms
+                fprintf(stdout,"Main thread doing unrelated work for %u ms before collecting..!\n",simulatedOtherWorkMsec);
+                usleep(simulatedOtherWorkMsec * 1000);
+
+                fprintf(stdout,"Main thread waiting for kicked workers to finish..!\n");
+                threadpoolMainThreadWaitForKickedWorkersToFinishTimeoutSeconds(&pool,10);
+            }
+            else
+            {
+                //After preparing the work they need to do the next function will start the threads and wait forever for them to complete their work
+                //it is equivalent to threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds(&pool,0);
+                fprintf(stdout,"Main thread waiting for workers to do tasks..!\n");
+                threadpoolMainThreadWaitForWorkersToFinish(&pool);
+
+                //Alternatively the next function has a hard timeout limit, if the wait for a thread takes more time
+                //the library will abort, terminating the execution of the process to avoid deadlocks..
+                //the given limit should be large and this function exists to prevent deadlocks in a very noticeable way
+                //threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds(&pool,10); //wait for up to 10 sec before stopping program execution
+            }
 
             //At this point the threads have finished and are idle!
             //Let's collect their work!

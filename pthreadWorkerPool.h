@@ -26,7 +26,7 @@ extern "C"
 {
 #endif
 
-static const char pthreadWorkerPoolVersion[]="0.41"; //0.41: async kick/wait split (threadpoolMainThreadKickWorkers + threadpoolMainThreadWaitForKickedWorkersToFinishTimeoutSeconds)
+static const char pthreadWorkerPoolVersion[]="0.42"; //0.42: fix threadpoolCreate hang/UB on partial pthread_create failure, use atomics for activeWorkers/workersWaiting, drop the mainThreadWaiting busy-wait spin in threadpoolWorkerLoopEnd
 
 #define SPIN_SLEEP_TIME_MICROSECONDS 120
 
@@ -50,10 +50,14 @@ struct threadContext
 struct workerPool
 {
     //---------------------
-    volatile char initialized;
-    volatile char work;
-    volatile char mainThreadWaiting;
+    volatile char initialized;      //Only ever touched by the controlling (main) thread, never by workers
+    volatile char work;             //Always read/written while holding startWorkMutex - protected by that lock
     //---------------------
+    // activeWorkers and workersWaiting are each written under one mutex (startWorkMutex) and read/decremented
+    // under a *different* mutex (completeWorkMutex), or read with no lock held at all (the busy-wait in
+    // threadpoolMainThreadPrepareWorkForWorkers). A single pthread mutex only guarantees memory visibility for
+    // accesses made while holding that same mutex, so relying purely on "volatile" here is not formally safe -
+    // access these two fields only through the __atomic_* builtins below.
     volatile int activeWorkers;
     volatile int workersWaiting;  // workers currently inside pthread_cond_wait on startWorkCondition
     //---------------------
@@ -281,9 +285,9 @@ static int threadpoolWorkerInitialWait(struct threadContext * ctx)
      pthread_cond_signal(&ctx->pool->completeWorkCondition);
      pthread_mutex_unlock(&ctx->pool->completeWorkMutex);
      pthread_mutex_lock(&ctx->pool->startWorkMutex);
-     ctx->pool->workersWaiting += 1;
+     __atomic_fetch_add(&ctx->pool->workersWaiting, 1, __ATOMIC_SEQ_CST);
      pthread_cond_wait(&ctx->pool->startWorkCondition,&ctx->pool->startWorkMutex);
-     ctx->pool->workersWaiting -= 1;
+     __atomic_fetch_sub(&ctx->pool->workersWaiting, 1, __ATOMIC_SEQ_CST);
      return 1;
     }
     return 0;
@@ -319,37 +323,36 @@ static int threadpoolWorkerLoopEnd(struct threadContext * ctx)
 {
     if (ctx==0) { return 0; }
 
-    // Get a lock on "CompleteMutex" and make sure that the main thread is waiting, then set "TheCompletedBatch" to "ThisThreadNumber".  Set "MainThreadWaiting" to "FALSE".
-    // If the main thread is not waiting, continue trying to get a lock on "CompleteMutex" until "MainThreadWaiting" is "TRUE".
-
-    //Spin until the main thread is in its waiting state before we signal it.
+    // Report completion: decrement activeWorkers and signal completeWorkCondition while holding
+    // completeWorkMutex. The main thread's wait loop (threadpoolMainThreadWaitFor...) always
+    // re-checks "activeWorkers>0" under this same mutex immediately before (and after) sleeping
+    // on completeWorkCondition, so it is safe to report completion even if the main thread has not
+    // reached its wait call yet - it will simply see activeWorkers already decremented once it gets
+    // there and will not block at all. This used to be gated behind a "mainThreadWaiting" flag that
+    // workers spun on (usleep(SPIN_SLEEP_TIME_MICROSECONDS) loop) until the main thread announced it
+    // was ready to collect - that spin was unnecessary given the predicate re-check above, and was
+    // wasting a full CPU core whenever a worker finished before the main thread got around to calling
+    // the Wait function (e.g. while pipelining with threadpoolMainThreadKickWorkers).
     pthread_mutex_lock(&ctx->pool->completeWorkMutex);
-    while ( !ctx->pool->mainThreadWaiting )
-    {
-        pthread_mutex_unlock(&ctx->pool->completeWorkMutex);
-        usleep(SPIN_SLEEP_TIME_MICROSECONDS);
-        pthread_mutex_lock(&ctx->pool->completeWorkMutex);
-    }
-    //--------------------------------------------------
 
     //We are officially no longer an active worker!
-    ctx->pool->activeWorkers -=1;
+    __atomic_fetch_sub(&ctx->pool->activeWorkers, 1, __ATOMIC_SEQ_CST);
+    pthread_cond_signal(&ctx->pool->completeWorkCondition);
 
     //We are done communicating with Coordinator on our completed work
     pthread_mutex_unlock(&ctx->pool->completeWorkMutex);
 
 
-    // Lock the "StartWorkMutex" before we send out the "CompleteCondition" signal.
-    // This way, we can enter a waiting state for the next round before the main thread broadcasts the "StartWorkCondition".
+    // Lock the "StartWorkMutex" so we can enter a waiting state for the next round before the main
+    // thread broadcasts the "StartWorkCondition".
     pthread_mutex_lock(&ctx->pool->startWorkMutex); //<- This will get released by threadpoolWorkerLoopCondition
-    ctx->pool->workersWaiting += 1;
-    pthread_cond_signal(&ctx->pool->completeWorkCondition);
+    __atomic_fetch_add(&ctx->pool->workersWaiting, 1, __ATOMIC_SEQ_CST);
 
     // Wait for the Main thread to send us the next "StartWorkCondition" broadcast.
     // Be sure to unlock the corresponding mutex immediately so that the other worker threads can exit their waiting state as well.
     unsigned long workerLoopBlockStartTime = GetTickCountMicrosecondsT();
     pthread_cond_wait(&ctx->pool->startWorkCondition, &ctx->pool->startWorkMutex);
-    ctx->pool->workersWaiting -= 1;
+    __atomic_fetch_sub(&ctx->pool->workersWaiting, 1, __ATOMIC_SEQ_CST);
     unsigned long workerLoopBlockFinishTime = GetTickCountMicrosecondsT();
 
     //report Resyncing lag with the rest of the thread pool
@@ -372,7 +375,7 @@ static int threadpoolMainThreadPrepareWorkForWorkers(struct workerPool * pool)
         // Spin until every worker has entered pthread_cond_wait on startWorkCondition.
         // Without this, a worker that finished the previous batch but hasn't yet reached
         // pthread_cond_wait can miss the upcoming broadcast and deadlock indefinitely.
-        while (pool->workersWaiting < (int)pool->numberOfThreads)
+        while (__atomic_load_n(&pool->workersWaiting, __ATOMIC_SEQ_CST) < (int)pool->numberOfThreads)
         {
             usleep(SPIN_SLEEP_TIME_MICROSECONDS);
         }
@@ -391,9 +394,10 @@ static int threadpoolMainThreadPrepareWorkForWorkers(struct workerPool * pool)
  *        merely takes the start lock), so the workers did not begin until the combined wait
  *        function ran — i.e. nothing ever overlapped. Call sequence for async use:
  *        Prepare -> Kick -> (main thread does other things) -> WaitForKickedWorkers.
- *        NOTE: workers that finish while the main thread is away spin on mainThreadWaiting
- *        (usleep(SPIN_SLEEP_TIME_MICROSECONDS) loop in threadpoolWorkerLoopEnd) until the wait
- *        call arrives — cheap, but a worker pool redesign could remove it.
+ *        A worker that finishes while the main thread is away does not block or spin at all: it
+ *        reports completion immediately (see threadpoolWorkerLoopEnd) and goes straight back to
+ *        sleep waiting for the next round, so the main thread's later WaitForKickedWorkers call
+ *        just finds activeWorkers already decremented.
  * @param pool Pointer to the worker pool.
  * @return Returns 1 on success, 0 on failure.
  */
@@ -404,7 +408,9 @@ static int threadpoolMainThreadKickWorkers(struct workerPool * pool)
     {
         pool->work=1;
         //We consider all workers as active from now on!
-        pool->activeWorkers = pool->numberOfThreads;
+        //Written under startWorkMutex but read/decremented under completeWorkMutex by workers -
+        //use an atomic store so that cross-mutex visibility does not depend on incidental barriers.
+        __atomic_store_n(&pool->activeWorkers, (int)pool->numberOfThreads, __ATOMIC_SEQ_CST);
         pthread_cond_broadcast(&pool->startWorkCondition); //Broadcast starting condition
         //Release lock for starting work that main thread held since threadpoolMainThreadPrepareWorkForWorkers was called
         pthread_mutex_unlock(&pool->startWorkMutex);       //Now start worker threads
@@ -435,17 +441,15 @@ static int threadpoolMainThreadWaitForKickedWorkersToFinishTimeoutSeconds(struct
         }
 
         pthread_mutex_lock(&pool->completeWorkMutex);
-        pool->mainThreadWaiting = 1;
 
-        while (pool->activeWorkers>0)
+        while (__atomic_load_n(&pool->activeWorkers, __ATOMIC_SEQ_CST)>0)
         {
-            pool->mainThreadWaiting = 1;
             if (timeoutSeconds!=0)
             {
                 int ret = pthread_cond_timedwait(&pool->completeWorkCondition, &pool->completeWorkMutex, &ts);
                 if (ret == ETIMEDOUT)
                 {
-                    fprintf(stderr, "\n\npthreadWorkerPool: Timeout (%u sec) occurred @ %u of %u, threads are stuck.\n", timeoutSeconds, pool->activeWorkers, pool->numberOfThreads);
+                    fprintf(stderr, "\n\npthreadWorkerPool: Timeout (%u sec) occurred @ %u of %u, threads are stuck.\n", timeoutSeconds, __atomic_load_n(&pool->activeWorkers, __ATOMIC_SEQ_CST), pool->numberOfThreads);
                     abort();
                 }
             } else
@@ -454,7 +458,6 @@ static int threadpoolMainThreadWaitForKickedWorkersToFinishTimeoutSeconds(struct
             }
         }
 
-        pool->mainThreadWaiting = 0;
         pthread_mutex_unlock(&pool->completeWorkMutex);
         return 1;
     }
@@ -476,7 +479,9 @@ static int threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds(struct worke
         pool->work=1;
 
         //We consider all workers as active from now on!
-        pool->activeWorkers = pool->numberOfThreads;
+        //Written under startWorkMutex but read/decremented under completeWorkMutex by workers -
+        //use an atomic store so that cross-mutex visibility does not depend on incidental barriers.
+        __atomic_store_n(&pool->activeWorkers, (int)pool->numberOfThreads, __ATOMIC_SEQ_CST);
 
         pthread_cond_broadcast(&pool->startWorkCondition); //Broadcast starting condition
 
@@ -502,13 +507,9 @@ static int threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds(struct worke
         //Signal that we can start and wait for finish...
         pthread_mutex_lock(&pool->completeWorkMutex);      //Make sure worker threads wont fall through after completion
         //From now on we are waiting for the workers to hand-over their finished jobs..
-        pool->mainThreadWaiting = 1;
 
-        while (pool->activeWorkers>0)
+        while (__atomic_load_n(&pool->activeWorkers, __ATOMIC_SEQ_CST)>0)
         {
-            // Keep mainThreadWaiting set so workers can proceed past their spin.
-            pool->mainThreadWaiting = 1;
-
             // pthread_cond_wait atomically releases completeWorkMutex and sleeps,
             // so no completion signal can be lost between the activeWorkers check and the wait.
             if (timeoutSeconds!=0)
@@ -516,7 +517,7 @@ static int threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds(struct worke
              int ret = pthread_cond_timedwait(&pool->completeWorkCondition, &pool->completeWorkMutex, &ts);
              if (ret == ETIMEDOUT)
                      {
-                        fprintf(stderr, "\n\npthreadWorkerPool: Timeout (%u sec) occurred @ %u of %u, threads are stuck.\n", timeoutSeconds, pool->activeWorkers, pool->numberOfThreads);
+                        fprintf(stderr, "\n\npthreadWorkerPool: Timeout (%u sec) occurred @ %u of %u, threads are stuck.\n", timeoutSeconds, __atomic_load_n(&pool->activeWorkers, __ATOMIC_SEQ_CST), pool->numberOfThreads);
                         abort();
                      }
             } else
@@ -526,8 +527,6 @@ static int threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds(struct worke
         }
 
         //We finished waiting..
-        pool->mainThreadWaiting = 0;
-
         pthread_mutex_unlock(&pool->completeWorkMutex);
 
         //--------------------------------------------------
@@ -571,7 +570,6 @@ static int threadpoolCreate(struct workerPool * pool,unsigned int numberOfThread
 
     //--------------------------------------------------
     pool->work = 0;
-    pool->mainThreadWaiting = 0;
     pool->workersWaiting = 0;
     pool->numberOfThreads = 0;
     pool->numberOfThreadSlots = numberOfThreadsToSpawn;
