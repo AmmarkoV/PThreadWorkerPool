@@ -98,7 +98,7 @@ int main(int argc, char *argv[])
     if (ompThreads!=0)
        {
          numberOfThreads = ompThreads;
-         fprintf(stdout,"Number of threads set to %u using OMP_NUM_THREADS environment variable\n",numberOfThreads);
+         fprintf(stdout,"Number of threads set to %d using OMP_NUM_THREADS environment variable\n",numberOfThreads);
        }
 
     if (argc>1)
@@ -109,13 +109,13 @@ int main(int argc, char *argv[])
                 {
                     if (i+1 >= argc) { fprintf(stderr,"--threads requires an argument\n"); break; }
                     numberOfThreads  = atoi(argv[i+1]);
-                    fprintf(stdout,"Number of threads set to %u\n",numberOfThreads);
+                    fprintf(stdout,"Number of threads set to %d\n",numberOfThreads);
                 } else
         if (strcmp(argv[i],"--iterations")==0)
                 {
                     if (i+1 >= argc) { fprintf(stderr,"--iterations requires an argument\n"); break; }
                     numberOfIterations  = atoi(argv[i+1]);
-                    fprintf(stdout,"Number of iterations set to %u\n",numberOfIterations);
+                    fprintf(stdout,"Number of iterations set to %d\n",numberOfIterations);
                 } else
         if (strcmp(argv[i],"--rt")==0)
                 {
@@ -140,10 +140,10 @@ int main(int argc, char *argv[])
      {
         fprintf(stdout,"Worker thread pool created.. \n");
         unsigned int iterationID;
-        for (iterationID=0; iterationID<numberOfIterations; iterationID++)
+        for (iterationID=0; iterationID<(unsigned int) numberOfIterations; iterationID++)
         {
             unsigned long poolStartTime = GetTickCountMicrosecondsT();
-            fprintf(stdout,"Iteration %u/%u \n",iterationID+1,numberOfIterations);
+            fprintf(stdout,"Iteration %u/%d \n",iterationID+1,numberOfIterations);
             fprintf(stdout,"----------------------------------------------------------------------------\n");
 
             //We signal to the library that we are now preparing work for workers
@@ -152,7 +152,7 @@ int main(int argc, char *argv[])
             fprintf(stdout,"Main thread preparing tasks for each worker thread..!\n");
             //We actually prepare some random input for each thread to compute..
             unsigned int contextID;
-            for (contextID=0; contextID<numberOfThreads; contextID++)
+            for (contextID=0; contextID<(unsigned int) numberOfThreads; contextID++)
             {
                 context[contextID].computationInput = (float)rand()/(float)(RAND_MAX/1000);
             }
@@ -191,7 +191,7 @@ int main(int argc, char *argv[])
             //Let's collect their work!
 
             fprintf(stdout,"Main thread collecting results..!\n");
-            for (contextID=0; contextID<numberOfThreads; contextID++)
+            for (contextID=0; contextID<(unsigned int) numberOfThreads; contextID++)
             {
                 fprintf(stdout,"Main thread recovered the output of thread %u | Output value : %f\n",contextID,context[contextID].computationOutput);
             }

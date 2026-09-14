@@ -229,7 +229,7 @@ static int set_realtime_thread_priority()
     // We'll set the priority to the maximum.
     params.sched_priority = sched_get_priority_max(SCHED_FIFO);
 
-    fprintf(stderr,"Trying to set thread realtime prio = %u \n",params.sched_priority);
+    fprintf(stderr,"Trying to set thread realtime prio = %d \n",params.sched_priority);
 
     // Attempt to set thread real-time priority to the SCHED_FIFO policy
     ret = pthread_setschedparam(this_thread, SCHED_FIFO, &params);
@@ -260,7 +260,7 @@ static int set_realtime_thread_priority()
     }
 
     // Print thread scheduling priority
-    fprintf(stderr,"Thread priority is now %u\n",params.sched_priority);
+    fprintf(stderr,"Thread priority is now %d\n",params.sched_priority);
     return 1;
 }
 
