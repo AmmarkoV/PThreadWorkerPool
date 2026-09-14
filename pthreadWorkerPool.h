@@ -449,7 +449,7 @@ static int threadpoolMainThreadWaitForKickedWorkersToFinishTimeoutSeconds(struct
                 int ret = pthread_cond_timedwait(&pool->completeWorkCondition, &pool->completeWorkMutex, &ts);
                 if (ret == ETIMEDOUT)
                 {
-                    fprintf(stderr, "\n\npthreadWorkerPool: Timeout (%u sec) occurred @ %u of %u, threads are stuck.\n", timeoutSeconds, __atomic_load_n(&pool->activeWorkers, __ATOMIC_SEQ_CST), pool->numberOfThreads);
+                    fprintf(stderr, "\n\npthreadWorkerPool: Timeout (%d sec) occurred @ %d of %u, threads are stuck.\n", timeoutSeconds, __atomic_load_n(&pool->activeWorkers, __ATOMIC_SEQ_CST), pool->numberOfThreads);
                     abort();
                 }
             } else
@@ -517,7 +517,7 @@ static int threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds(struct worke
              int ret = pthread_cond_timedwait(&pool->completeWorkCondition, &pool->completeWorkMutex, &ts);
              if (ret == ETIMEDOUT)
                      {
-                        fprintf(stderr, "\n\npthreadWorkerPool: Timeout (%u sec) occurred @ %u of %u, threads are stuck.\n", timeoutSeconds, __atomic_load_n(&pool->activeWorkers, __ATOMIC_SEQ_CST), pool->numberOfThreads);
+                        fprintf(stderr, "\n\npthreadWorkerPool: Timeout (%d sec) occurred @ %d of %u, threads are stuck.\n", timeoutSeconds, __atomic_load_n(&pool->activeWorkers, __ATOMIC_SEQ_CST), pool->numberOfThreads);
                         abort();
                      }
             } else
