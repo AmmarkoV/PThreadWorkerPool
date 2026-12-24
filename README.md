@@ -113,7 +113,7 @@ The header also provides several optional thread/process tuning helpers:
 |---|---|
 | `stick_this_thread_to_core(id)` | Pin calling thread to a CPU core (wraps around if `id` exceeds core count) |
 | `set_realtime_thread_priority()` | Set calling thread to `SCHED_FIFO` max priority |
-| `set_process_nice(value)` | Adjust process nice value via `nice()` |
+| `set_process_nice(value)` | Set process nice value (absolute, not an increment) |
 | `elevate_nice_priority(value)` | Adjust process nice value via `setpriority()` (requires privileges for negative values) |
 | `get_omp_num_threads_from_env()` | Read `OMP_NUM_THREADS` environment variable |
 | `GetTickCountMicrosecondsT()` | Monotonic microsecond timestamp |
