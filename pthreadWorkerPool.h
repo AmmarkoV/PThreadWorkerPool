@@ -26,7 +26,7 @@ extern "C"
 {
 #endif
 
-static const char pthreadWorkerPoolVersion[]="0.43"; //0.43: generation counter + shutdown flag replace the workersWaiting spin (fixes threadpoolDestroy deadlock and spurious wakeups), workers return normally instead of pthread_exit, monotonic timeouts, C++ / _GNU_SOURCE build fixes
+static const char pthreadWorkerPoolVersion[]="0.44"; //0.44: only the last worker to finish signals completion, all functions are static inline, clearer threadpoolCreate failure message
 
 //Can be overridden during compilation using -DDEBUG_LOG=1
 #ifndef DEBUG_LOG
@@ -48,7 +48,7 @@ typedef volatile int threadpoolAtomicInt;
 
 static inline int  threadpoolAtomicLoad(threadpoolAtomicInt * v)          { return __atomic_load_n(v, THREADPOOL_ATOMIC_ORDER); }
 static inline void threadpoolAtomicStore(threadpoolAtomicInt * v, int x)  { __atomic_store_n(v, x, THREADPOOL_ATOMIC_ORDER); }
-static inline void threadpoolAtomicDecrement(threadpoolAtomicInt * v)     { __atomic_fetch_sub(v, 1, THREADPOOL_ATOMIC_ORDER); }
+static inline int  threadpoolAtomicDecrement(threadpoolAtomicInt * v)     { return __atomic_sub_fetch(v, 1, THREADPOOL_ATOMIC_ORDER); } //Returns the new value
 
 /**
  * @brief Structure representing a thread context.
@@ -98,7 +98,7 @@ struct workerPool
     pthread_t * workerPoolIDs;
 };
 
-static void logmsg(const char *format, ...)
+static inline void logmsg(const char *format, ...)
 {
  #if DEBUG_LOG
     va_list args;
@@ -119,7 +119,7 @@ static void logmsg(const char *format, ...)
 
 static unsigned long tickBaseTPMN = 0;
 static pthread_once_t tickBaseOnce = PTHREAD_ONCE_INIT;
-static void initTickBase(void)
+static inline void initTickBase(void)
 {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
@@ -130,7 +130,7 @@ static void initTickBase(void)
  * @brief Return number of clock ticks for our system in microseconds
  * @return Returns number of ticks in microseconds.
  */
-static unsigned long GetTickCountMicrosecondsT()
+static inline unsigned long GetTickCountMicrosecondsT()
 {
     pthread_once(&tickBaseOnce, initTickBase);
     struct timespec ts;
@@ -144,7 +144,7 @@ static unsigned long GetTickCountMicrosecondsT()
  * @param nanoseconds The number of nanoseconds to sleep.
  * @return Returns 0 on success, -1 on failure.
  */
-static int nanoSleepT(long nanoseconds)
+static inline int nanoSleepT(long nanoseconds)
 {
     struct timespec req, rem;
 
@@ -159,7 +159,7 @@ static int nanoSleepT(long nanoseconds)
  * @param Core we want to associate this thread with.
  * @return Returns 0 on success, see pthread_setaffinity_np return values for possible failure codes.
  */
-static int stick_this_thread_to_core(int core_id)
+static inline int stick_this_thread_to_core(int core_id)
 {
    #ifdef _GNU_SOURCE
    int num_cores = sysconf(_SC_NPROCESSORS_ONLN);
@@ -186,7 +186,7 @@ static int stick_this_thread_to_core(int core_id)
  * @param priority The niceness value to set (-20 for highest priority, 19 for lowest)
  * @return Returns 1 on success, 0 on failure.
  */
-static int set_process_nice(int priority)
+static inline int set_process_nice(int priority)
 {
     if (setpriority(PRIO_PROCESS, 0, priority) == -1)
     {
@@ -205,7 +205,7 @@ static int set_process_nice(int priority)
  * @param priority The nice value to set (-20 for highest priority, 19 for lowest)
  * @return Returns 1 on success, 0 on failure.
  */
-static int elevate_nice_priority(int priority)
+static inline int elevate_nice_priority(int priority)
 {
     if (setpriority(PRIO_PROCESS, 0, priority) == -1)
     {
@@ -223,7 +223,7 @@ static int elevate_nice_priority(int priority)
  * @brief Function for setting the real-time priority of a thread.
  * @return Returns 1 on success, 0 on failure.
  */
-static int set_realtime_thread_priority()
+static inline int set_realtime_thread_priority()
 {
     int ret;
 
@@ -277,7 +277,7 @@ static int set_realtime_thread_priority()
  * @brief Function for retrieving the OMP_NUM_THREADS
  * @return Returns the number of threads or 0 if OMP_NUM_THREADS is not declared.
  */
-static int get_omp_num_threads_from_env(void)
+static inline int get_omp_num_threads_from_env(void)
 {
     const char *env = getenv("OMP_NUM_THREADS");
     if (env != NULL) {
@@ -293,7 +293,7 @@ static int get_omp_num_threads_from_env(void)
  *        broadcast) means that a broadcast sent before we got here is not lost, and spurious wakeups are harmless.
  * @param ctx Pointer to the thread context.
  */
-static void threadpoolWorkerWaitForNextRound(struct threadContext * ctx)
+static inline void threadpoolWorkerWaitForNextRound(struct threadContext * ctx)
 {
     while ( (ctx->pool->generation==ctx->seenGeneration) && (!ctx->pool->shutdown) )
     {
@@ -306,7 +306,7 @@ static void threadpoolWorkerWaitForNextRound(struct threadContext * ctx)
  * @param ctx Pointer to the thread context.
  * @return Returns 1 on success, 0 on failure.
  */
-static int threadpoolWorkerInitialWait(struct threadContext * ctx)
+static inline int threadpoolWorkerInitialWait(struct threadContext * ctx)
 {
     if (ctx!=0)
     {
@@ -326,7 +326,7 @@ static int threadpoolWorkerInitialWait(struct threadContext * ctx)
  * @param ctx Pointer to the thread context.
  * @return Returns 1 if there is work to do, 0 if the pool is shutting down and the worker function should clean up and return.
  */
-static int threadpoolWorkerLoopCondition(struct threadContext * ctx)
+static inline int threadpoolWorkerLoopCondition(struct threadContext * ctx)
 {
     if (ctx==0) { return 0; }
 
@@ -342,7 +342,7 @@ static int threadpoolWorkerLoopCondition(struct threadContext * ctx)
  * @param ctx Pointer to the thread context.
  * @return Returns 1 on success, 0 on failure.
  */
-static int threadpoolWorkerLoopEnd(struct threadContext * ctx)
+static inline int threadpoolWorkerLoopEnd(struct threadContext * ctx)
 {
     if (ctx==0) { return 0; }
 
@@ -359,8 +359,11 @@ static int threadpoolWorkerLoopEnd(struct threadContext * ctx)
     pthread_mutex_lock(&ctx->pool->completeWorkMutex);
 
     //We are officially no longer an active worker!
-    threadpoolAtomicDecrement(&ctx->pool->activeWorkers);
-    pthread_cond_signal(&ctx->pool->completeWorkCondition);
+    //Only the last worker to finish needs to wake up the main thread
+    if (threadpoolAtomicDecrement(&ctx->pool->activeWorkers)==0)
+    {
+        pthread_cond_signal(&ctx->pool->completeWorkCondition);
+    }
 
     //We are done communicating with Coordinator on our completed work
     pthread_mutex_unlock(&ctx->pool->completeWorkMutex);
@@ -378,14 +381,14 @@ static int threadpoolWorkerLoopEnd(struct threadContext * ctx)
     return 1;
 }
 
-static int threadpoolMainThreadWaitForKickedWorkersToFinishTimeoutSeconds(struct workerPool * pool, int timeoutSeconds);
+static inline int threadpoolMainThreadWaitForKickedWorkersToFinishTimeoutSeconds(struct workerPool * pool, int timeoutSeconds);
 
 /**
  * @brief Function for preparing work for worker threads by the main thread.
  * @param pool Pointer to the worker pool.
  * @return Returns 1 on success, 0 on failure.
  */
-static int threadpoolMainThreadPrepareWorkForWorkers(struct workerPool * pool)
+static inline int threadpoolMainThreadPrepareWorkForWorkers(struct workerPool * pool)
 {
     if (pool==0) { return 0; }
 
@@ -416,7 +419,7 @@ static int threadpoolMainThreadPrepareWorkForWorkers(struct workerPool * pool)
  * @param pool Pointer to the worker pool.
  * @return Returns 1 on success, 0 on failure.
  */
-static int threadpoolMainThreadKickWorkers(struct workerPool * pool)
+static inline int threadpoolMainThreadKickWorkers(struct workerPool * pool)
 {
     if (pool==0) { return 0; }
     if (pool->initialized)
@@ -443,7 +446,7 @@ static int threadpoolMainThreadKickWorkers(struct workerPool * pool)
  * @param timeout Number of seconds to wait, otherwise abort process as stuck (0 = wait forever).
  * @return Returns 1 on success, 0 on failure.
  */
-static int threadpoolMainThreadWaitForKickedWorkersToFinishTimeoutSeconds(struct workerPool * pool, int timeoutSeconds)
+static inline int threadpoolMainThreadWaitForKickedWorkersToFinishTimeoutSeconds(struct workerPool * pool, int timeoutSeconds)
 {
     if (pool==0) { return 0; }
     if (pool->initialized)
@@ -486,7 +489,7 @@ static int threadpoolMainThreadWaitForKickedWorkersToFinishTimeoutSeconds(struct
  * @param timeout Number of seconds to wait for threads to complete their work, otherwise abort process as stuck (0 = wait forever).
  * @return Returns 1 on success, 0 on failure.
  */
-static int threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds(struct workerPool * pool, int timeoutSeconds)
+static inline int threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds(struct workerPool * pool, int timeoutSeconds)
 {
     //Start worker threads, this also releases the lock held since threadpoolMainThreadPrepareWorkForWorkers was called
     if (!threadpoolMainThreadKickWorkers(pool)) { return 0; }
@@ -500,7 +503,7 @@ static int threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds(struct worke
  * @param pool Pointer to the worker pool.
  * @return Returns 1 on success, 0 on failure.
  */
-static int threadpoolMainThreadWaitForWorkersToFinish(struct workerPool * pool)
+static inline int threadpoolMainThreadWaitForWorkersToFinish(struct workerPool * pool)
 {
   return threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds(pool,0);
 }
@@ -511,9 +514,10 @@ static int threadpoolMainThreadWaitForWorkersToFinish(struct workerPool * pool)
  * @param numberOfThreadsToSpawn Number of threads to spawn in the pool.
  * @param workerFunction Pointer to the worker function.
  * @param argument Argument to pass to the worker function.
- * @return Returns 1 on success, 0 on failure.
+ * @return Returns 1 on success, 0 on failure. If only some of the threads could be started this is also a failure,
+ *         call threadpoolDestroy to stop them and release the pool (it is safe to call after any failure).
  */
-static int threadpoolCreate(struct workerPool * pool,unsigned int numberOfThreadsToSpawn,void * (*workerFunction)(void *), void * argument)
+static inline int threadpoolCreate(struct workerPool * pool,unsigned int numberOfThreadsToSpawn,void * (*workerFunction)(void *), void * argument)
 {
     if (pool==0)
     {
@@ -593,7 +597,7 @@ static int threadpoolCreate(struct workerPool * pool,unsigned int numberOfThread
 
     if (threadsCreated!=(int)numberOfThreadsToSpawn)
     {
-        fprintf(stderr,"Failed spawning %u of %u worker threads, continuing with the ones that started\n",numberOfThreadsToSpawn-threadsCreated,numberOfThreadsToSpawn);
+        fprintf(stderr,"Failed spawning %u of %u worker threads, the pool can not be used, call threadpoolDestroy to release it\n",numberOfThreadsToSpawn-threadsCreated,numberOfThreadsToSpawn);
     }
 
     //Wait for all threads that actually started to signal that they are initialized.
@@ -633,7 +637,7 @@ static int threadpoolCreate(struct workerPool * pool,unsigned int numberOfThread
  * @param pool Pointer to the worker pool to be destroyed.
  * @return Returns 1 on success, 0 on failure.
  */
-static int threadpoolDestroy(struct workerPool *pool)
+static inline int threadpoolDestroy(struct workerPool *pool)
 {
    if ( (pool!=0) && (pool->workerPoolIDs!=0) && (pool->workerPoolContext!=0) )
     {

@@ -29,6 +29,8 @@
 				</Compiler>
 				<Linker>
 					<Add option="-s" />
+					<Add option="-pthread" />
+					<Add option="-lm" />
 				</Linker>
 			</Target>
 		</Build>

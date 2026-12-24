@@ -32,6 +32,7 @@ Available flags:
 | `--threads N` | Number of worker threads (default: 8) |
 | `--iterations N` | Number of work iterations (default: 128) |
 | `--rt` | Attempt to elevate process priority |
+| `--async` | Use the Prepare / Kick / WaitForKicked pattern (see [Doing other work while the workers run](#doing-other-work-while-the-workers-run)) |
 
 The thread count can also be set via the `OMP_NUM_THREADS` environment variable, which the library reads automatically if set.
 
@@ -67,6 +68,8 @@ void *workerThread(void *arg)
 
         threadpoolWorkerLoopEnd(ptr);
     }
+
+    // The pool is being destroyed, release any per-thread resources here
     return 0;
 }
 ```
@@ -77,7 +80,13 @@ void *workerThread(void *arg)
 struct workerPool pool = {0};
 struct workerThreadContext *context = calloc(numThreads, sizeof(*context));
 
-threadpoolCreate(&pool, numThreads, workerThread, context);
+if (!threadpoolCreate(&pool, numThreads, workerThread, context))
+{
+    fprintf(stderr, "Could not create the thread pool\n");
+    threadpoolDestroy(&pool); // Stops any threads that did start
+    free(context);
+    return 1;
+}
 
 for (int iter = 0; iter < numIterations; iter++)
 {
@@ -104,6 +113,24 @@ To abort instead of hanging if threads get stuck, use the timeout variant:
 ```c
 threadpoolMainThreadWaitForWorkersToFinishTimeoutSeconds(&pool, 10);
 ```
+
+### Doing other work while the workers run
+
+`threadpoolMainThreadWaitForWorkersToFinish` starts the workers and blocks until they are done. To keep the main thread busy in the meantime, split it into its two halves:
+
+```c
+threadpoolMainThreadPrepareWorkForWorkers(&pool);
+// Set inputs for each thread
+
+threadpoolMainThreadKickWorkers(&pool); // Start workers, returns immediately
+
+// Do unrelated work here, but don't touch the workers' inputs or outputs yet
+
+threadpoolMainThreadWaitForKickedWorkersToFinishTimeoutSeconds(&pool, 10); // 0 = wait forever
+// Read results
+```
+
+After a Kick use the `WaitForKicked` function, not `threadpoolMainThreadWaitForWorkersToFinish`, which would try to start the workers again.
 
 ## Utility functions
 
